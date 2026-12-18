@@ -1,7 +1,8 @@
 name: cbci-probe
 
 # Smoke test of the CI core on hosted runners: core -> plan -> lint -> sdist -> one
-# linux x64 prebuild -> validate that prebuild on every validate Node.
+# linux prebuild (arch and libc picked at dispatch) -> validate that prebuild on every
+# validate Node.
 
 on:
   workflow_dispatch:
@@ -21,6 +22,14 @@ on:
         required: false
         default: "couchnode/ci_scripts_v1"
         type: string
+      arch:
+        description: "Architecture of the probe prebuild. arm64 runs on ubuntu-24.04-arm."
+        required: false
+        default: "x64"
+        type: choice
+        options:
+          - x64
+          - arm64
       libc:
         description: "linux libc flavor for the probe prebuild. musllinux skips validate (it needs a musl Node)."
         required: false
@@ -132,7 +141,7 @@ jobs:
       - name: Display info
         run: bash "$CORE/tasks.sh" display-info
 
-      # One linux x64 build cell, picked by libc (musllinux cells have platform "alpine"),
+      # One linux build cell, picked by arch and libc (musllinux cells have platform "alpine"),
       # and the validate cells that install its prebuild.
       - name: Build matrices
         id: matrix
@@ -141,12 +150,12 @@ jobs:
           node "$CORE/gha.mjs" matrices > matrices.json
           build=$(jq -c '
             [ .build_prebuild.include[]
-              | select(.arch == "x64" and .libc == $ENV.PROBE_LIBC) ]
+              | select(.arch == $ENV.PROBE_ARCH and .libc == $ENV.PROBE_LIBC) ]
             | {include: .}' matrices.json)
           echo "$build" | jq .
           count=$(jq '.include | length' <<<"$build")
           if [ "$count" -ne 1 ]; then
-            echo "::error::expected exactly 1 cell for x64/${PROBE_LIBC}, build_prebuild has ${count}"
+            echo "::error::expected exactly 1 cell for ${PROBE_ARCH}/${PROBE_LIBC}, build_prebuild has ${count}"
             exit 1
           fi
           artifact=$(jq -r '.include[0].artifact' <<<"$build")
@@ -157,6 +166,7 @@ jobs:
           echo "validate_matrix=$validate" >> "$GITHUB_OUTPUT"
         env:
           # Via env: an input interpolated into the script would be executed.
+          PROBE_ARCH: ${{ inputs.arch }}
           PROBE_LIBC: ${{ inputs.libc }}
 
       - name: Upload plan
