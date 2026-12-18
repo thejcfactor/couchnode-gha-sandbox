@@ -1,0 +1,686 @@
+name: build_prebuilds
+
+# Full build matrix: core -> plan -> lint -> sdist -> prebuilds -> validate, with every cell
+# taken from `gha.mjs matrices`. Dispatched on its own, or called by tests.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cbci_repo:
+        description: "Public repository holding the CI core."
+        required: false
+        default: "couchbaselabs/sdkbuild-jenkinsfiles"
+        type: string
+      cbci_ref:
+        description: "CI core ref (branch/tag/sha). A work branch tests unpublished core."
+        required: false
+        default: "master"
+        type: string
+      cbci_path:
+        description: "Directory of the CI core inside cbci_repo."
+        required: false
+        default: "couchnode/ci_scripts_v1"
+        type: string
+      sdk_ref:
+        description: "SDK ref to build (branch/tag/sha), e.g. release47. Blank = the dispatch ref."
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Narrow to these platforms (linux, alpine, macos, windows). Blank = config."
+        required: false
+        default: ""
+        type: string
+      arches:
+        description: "Narrow to these arches (x64, arm64). Blank = config."
+        required: false
+        default: ""
+        type: string
+      validate_node_versions:
+        description: "Validate on these Node versions, e.g. 20.20.2,26.11.1 (skips the engines filter). Blank = config."
+        required: false
+        default: ""
+        type: string
+      build_node_version:
+        description: "Node the prebuilds build under (the N-API floor). Blank = config."
+        required: false
+        default: ""
+        type: string
+      install_types:
+        description: "Validate installs: prebuild, sdist or both. sdist compiles in every validate cell."
+        required: false
+        default: "prebuild"
+        type: string
+      is_release:
+        description: "Release build (CBCI_IS_RELEASE): needs version, long artifact retention."
+        required: false
+        default: false
+        type: boolean
+      version:
+        description: "Version to stamp, MAJOR.MINOR.PATCH[-prerelease], no leading v. Required with is_release."
+        required: false
+        default: ""
+        type: string
+      config_override:
+        description: "JSON object deep-merged over ci-config.yaml (CBCI_CONFIG_OVERRIDE)."
+        required: false
+        default: ""
+        type: string
+      verbose:
+        description: "Verbose CMake output."
+        required: false
+        default: false
+        type: boolean
+
+  # tests.yml calls this so the tests run against this run's prebuilds. Same inputs as
+  # dispatch; a caller gets these defaults for anything it leaves out.
+  workflow_call:
+    inputs:
+      cbci_repo:
+        description: "Public repository holding the CI core."
+        required: false
+        default: "couchbaselabs/sdkbuild-jenkinsfiles"
+        type: string
+      cbci_ref:
+        description: "CI core ref (branch/tag/sha). A work branch tests unpublished core."
+        required: false
+        default: "master"
+        type: string
+      cbci_path:
+        description: "Directory of the CI core inside cbci_repo."
+        required: false
+        default: "couchnode/ci_scripts_v1"
+        type: string
+      sdk_ref:
+        description: "SDK ref to build (branch/tag/sha), e.g. release47. Blank = the dispatch ref."
+        required: false
+        default: ""
+        type: string
+      platforms:
+        description: "Narrow to these platforms (linux, alpine, macos, windows). Blank = config."
+        required: false
+        default: ""
+        type: string
+      arches:
+        description: "Narrow to these arches (x64, arm64). Blank = config."
+        required: false
+        default: ""
+        type: string
+      validate_node_versions:
+        description: "Validate on these Node versions, e.g. 20.20.2,26.11.1 (skips the engines filter). Blank = config."
+        required: false
+        default: ""
+        type: string
+      build_node_version:
+        description: "Node the prebuilds build under (the N-API floor). Blank = config."
+        required: false
+        default: ""
+        type: string
+      install_types:
+        description: "Validate installs: prebuild, sdist or both. sdist compiles in every validate cell."
+        required: false
+        default: "prebuild"
+        type: string
+      is_release:
+        description: "Release build (CBCI_IS_RELEASE): needs version, long artifact retention."
+        required: false
+        default: false
+        type: boolean
+      version:
+        description: "Version to stamp, MAJOR.MINOR.PATCH[-prerelease], no leading v. Required with is_release."
+        required: false
+        default: ""
+        type: string
+      config_override:
+        description: "JSON object deep-merged over ci-config.yaml (CBCI_CONFIG_OVERRIDE)."
+        required: false
+        default: ""
+        type: string
+      verbose:
+        description: "Verbose CMake output."
+        required: false
+        default: false
+        type: boolean
+    outputs:
+      sdk_sha:
+        description: "The SDK commit every job built."
+        value: ${{ jobs.plan.outputs.sdk_sha }}
+      prebuilds_built:
+        description: "'true' when sdist and every build cell succeeded, even if a validate cell did not."
+        value: ${{ jobs.prebuilds.outputs.built }}
+
+permissions:
+  contents: read
+
+# github.workflow is the caller's name when called, so a dispatched build_prebuilds never
+# cancels the build a tests.yml run is waiting on.
+concurrency:
+  group: ${{ github.workflow }}-build_prebuilds-${{ github.ref }}-${{ inputs.sdk_ref }}
+  cancel-in-progress: true
+
+env:
+  CORE: ${{ github.workspace }}/core
+  # Kept apart from the core so the core never dirties the version stamp or gets linted.
+  SDK: ${{ github.workspace }}/sdk
+  CBCI_PROJECT_ROOT: ${{ github.workspace }}/sdk
+  # Tooling Node for the engine, lint and sdist, and the host Node of container cells.
+  CBCI_DEFAULT_NODE: "22.14.0"
+  # The cxx core's CPM deps need cmake < 4.
+  CBCI_CMAKE_VERSION: "3.31.*"
+  # Every job resolves the same plan, so every job gets the same narrowing.
+  PLATFORMS: ${{ inputs.platforms }}
+  ARCHES: ${{ inputs.arches }}
+  VALIDATE_NODE_VERSIONS: ${{ inputs.validate_node_versions }}
+  BUILD_NODE_VERSION: ${{ inputs.build_node_version }}
+  INSTALL_TYPES: ${{ inputs.install_types }}
+  CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
+  CBCI_IS_RELEASE: ${{ inputs.is_release && 'true' || '' }}
+  # sdist stamps it into package.json; the prebuild names come from the packed one.
+  CBCI_VERSION: ${{ inputs.version }}
+  RETENTION_DAYS: ${{ inputs.is_release && 30 || 3 }}
+
+jobs:
+  core:
+    name: core (${{ inputs.cbci_ref }})
+    runs-on: ubuntu-24.04
+    steps:
+      # bootstrap.sh verifies every file against its pinned sha256.
+      - name: Stage CI core
+        run: |
+          set -euo pipefail
+          base="https://raw.githubusercontent.com/${CBCI_REPO}/${CBCI_REF}/${CBCI_PATH}"
+          echo "CI core from ${base}"
+          curl -fsSL "${base}/bootstrap.sh" -o "${RUNNER_TEMP}/bootstrap.sh"
+          CBCI_BASE_URL="$base" CBCI_DEST="$CORE" bash "${RUNNER_TEMP}/bootstrap.sh"
+        env:
+          CBCI_REPO: ${{ inputs.cbci_repo }}
+          CBCI_REF: ${{ inputs.cbci_ref }}
+          CBCI_PATH: ${{ inputs.cbci_path }}
+
+      # Re-checked by every consumer: artifacts are not a verified channel. node_modules is
+      # left behind; each consumer reinstalls it from the verified package-lock.json.
+      - name: Record core digests
+        working-directory: core
+        run: |
+          set -euo pipefail
+          rm -rf node_modules
+          find . -maxdepth 1 -type f -printf '%P\n' | sort | xargs sha256sum > "${RUNNER_TEMP}/SHA256SUMS"
+          mv "${RUNNER_TEMP}/SHA256SUMS" SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload core
+        uses: actions/upload-artifact@v7
+        with:
+          name: cbci-core
+          path: core/
+          retention-days: 3
+
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    needs: core
+    outputs:
+      sdk_sha: ${{ steps.sdk.outputs.sha }}
+      build_matrix: ${{ steps.matrix.outputs.build_matrix }}
+      has_build: ${{ steps.matrix.outputs.has_build }}
+      validate_matrix: ${{ steps.matrix.outputs.validate_matrix }}
+      has_validate: ${{ steps.matrix.outputs.has_validate }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core
+          path: core
+
+      # bash on every runner, Windows included (Git Bash).
+      - name: Verify core digests
+        shell: bash
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.CBCI_DEFAULT_NODE }}
+
+      - name: Install engine deps
+        working-directory: core
+        run: npm ci --omit=dev --ignore-scripts
+
+      # Full depth: the commit gates need history.
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          ref: ${{ inputs.sdk_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # One sha for every later job, so a branch that moves mid-run cannot split the build.
+      - name: Resolve SDK sha
+        id: sdk
+        run: |
+          set -euo pipefail
+          sha=$(git -C sdk rev-parse HEAD)
+          echo "SDK ${SDK_REF:-$GITHUB_REF_NAME} -> ${sha}"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          # Travels with the plan, so tests.yml can test this run's prebuilds from a later run.
+          echo "${sha}" > sdk_sha
+        env:
+          SDK_REF: ${{ inputs.sdk_ref }}
+
+      # A release needs a version, and is pinned to the sha resolved above.
+      - name: Validate input
+        run: node "$CORE/gha.mjs" validate-input build_prebuilds
+        env:
+          CBCI_SHA: ${{ steps.sdk.outputs.sha }}
+
+      - name: Validate config
+        run: node "$CORE/engine.mjs" validate-config
+
+      - name: Display info
+        run: bash "$CORE/tasks.sh" display-info
+
+      - name: Build matrices
+        id: matrix
+        env:
+          SDK_REF: ${{ inputs.sdk_ref }}
+          SDK_SHA: ${{ steps.sdk.outputs.sha }}
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+          CORE_SRC: ${{ inputs.cbci_repo }}@${{ inputs.cbci_ref }}/${{ inputs.cbci_path }}
+        run: |
+          set -euo pipefail
+          node "$CORE/gha.mjs" matrices > matrices.json
+          jq . matrices.json
+          {
+            echo "### Plan"
+            echo "#### Run"
+            echo "| setting | value |"
+            echo "| --- | --- |"
+            echo "| trigger | ${GITHUB_EVENT_NAME} by ${GITHUB_ACTOR} on \`${GITHUB_REF_NAME}\` |"
+            echo "| SDK | \`${SDK_SHA}\` |"
+            echo "| CI core | \`${CORE_SRC}\` |"
+            jq -r 'to_entries[] | select(.value != "" and .value != null and .value != false)
+              | "| input `\(.key)` | \(.value | tostring | gsub("\\s*\n\\s*"; "; ")) |"' <<<"${INPUTS_JSON}"
+            echo
+            echo "#### Build ($(jq '.build_prebuild.include | length' matrices.json) prebuilds)"
+            echo "| platform | libc | arch | build node | where | runner |"
+            echo "| --- | --- | --- | --- | --- | --- |"
+            jq -r '.build_prebuild.include[]
+              | "| \(.platform) | \(.libc // "") | \(.arch) | \(.node_version)"
+              + " | \(if .container then "container" else "runner" end) | \(.os) |"' matrices.json
+            echo
+            echo "#### Validate ($(jq '.validate.include | length' matrices.json) cells)"
+            echo "| platform | libc | arch | node | install |"
+            echo "| --- | --- | --- | --- | --- |"
+            jq -r '.validate.include[]
+              | "| \(.platform) | \(.libc // "") | \(.arch) | \(.version) | \(.install_type) |"' matrices.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "build_matrix=$(jq -c '{include: .build_prebuild.include}' matrices.json)"
+            echo "has_build=$(jq -c '.build_prebuild.has_build_prebuild' matrices.json)"
+            echo "validate_matrix=$(jq -c '{include: .validate.include}' matrices.json)"
+            echo "has_validate=$(jq -c '.validate.has_validate' matrices.json)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload plan
+        uses: actions/upload-artifact@v7
+        with:
+          name: plan
+          path: |
+            matrices.json
+            sdk_sha
+          retention-days: ${{ env.RETENTION_DAYS }}
+
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    needs: [core, plan]
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core
+          path: core
+
+      # bash on every runner, Windows included (Git Bash).
+      - name: Verify core digests
+        shell: bash
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.CBCI_DEFAULT_NODE }}
+
+      - name: Install engine deps
+        working-directory: core
+        run: npm ci --omit=dev --ignore-scripts
+
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          ref: ${{ needs.plan.outputs.sdk_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Lint
+        run: bash "$CORE/tasks.sh" lint
+        env:
+          CBCI_LOG_FILE: ${{ github.workspace }}/logs/lint.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-lint
+          path: logs/
+          retention-days: ${{ env.RETENTION_DAYS }}
+          if-no-files-found: warn
+
+  sdist:
+    name: sdist
+    runs-on: ubuntu-24.04
+    needs: [core, plan, lint]
+    env:
+      CBCI_SHA: ${{ needs.plan.outputs.sdk_sha }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core
+          path: core
+
+      # bash on every runner, Windows included (Git Bash).
+      - name: Verify core digests
+        shell: bash
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.CBCI_DEFAULT_NODE }}
+
+      - name: Install engine deps
+        working-directory: core
+        run: npm ci --omit=dev --ignore-scripts
+
+      # The runner's own cmake may be 4.x. sdist configures the core to bake the CPM cache.
+      - name: Pin CMake
+        run: |
+          set -euo pipefail
+          pipx install --force "cmake==${CBCI_CMAKE_VERSION}"
+          cmake --version
+
+      # Submodules here only: the sdist bakes the CPM cache every prebuild builds from.
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          ref: ${{ needs.plan.outputs.sdk_sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build sdist
+        run: bash "$CORE/tasks.sh" sdist
+        env:
+          CBCI_LOG_FILE: ${{ github.workspace }}/logs/sdist.log
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: |
+            sdk/*.tgz
+            sdk/buildInfo/
+          retention-days: ${{ env.RETENTION_DAYS }}
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-sdist
+          path: logs/
+          retention-days: ${{ env.RETENTION_DAYS }}
+          if-no-files-found: warn
+
+  build:
+    name: build ${{ matrix.platform }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    needs: [core, plan, sdist]
+    if: ${{ needs.plan.outputs.has_build == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.build_matrix) }}
+    env:
+      CBCI_BUILD_PLATFORM: ${{ matrix.platform }}
+      CBCI_BUILD_ARCH: ${{ matrix.arch }}
+      CBCI_BUILD_LIBC: ${{ matrix.libc }}
+      CBCI_BUILD_RUNTIME: ${{ matrix.runtime }}
+      CBCI_BUILD_NODE_VERSION: ${{ matrix.node_version }}
+      CBCI_SHA: ${{ needs.plan.outputs.sdk_sha }}
+      CBCI_VERBOSE_MAKEFILE: ${{ inputs.verbose && 'true' || '' }}
+      CBCI_LOG_FILE: ${{ github.workspace }}/logs/prebuild.log
+      # build-info's `build`. Called from publish or tests, these name the caller's run.
+      CBCI_BUILD_REF: "${{ github.workflow }} #${{ github.run_number }} (run ${{ github.run_id }}, attempt ${{ github.run_attempt }})"
+      # Windows: windows-2022 has only Visual Studio 2022, whose default MSVC (19.4x) builds a
+      # binary that crashes against an older msvcp140.dll. tasks.ps1 pins this toolset and
+      # fails the build if the compiler that ran is outside it.
+      CBCI_MSVC_TOOLSET: v142
+      # Windows: MSBuild workers otherwise linger holding mspdbsrv and the build tree.
+      MSBUILDDISABLENODEREUSE: "1"
+    steps:
+      # build-info's `agent` and `runner_image`. The runner context is not allowed in job-level
+      # env, and the image is only in the runner's variables.
+      - name: Record runner
+        shell: bash
+        run: |
+          echo "CBCI_BUILD_AGENT=${RUNNER_NAME:-unknown}" >> "$GITHUB_ENV"
+          echo "CBCI_BUILD_IMAGE=${ImageOS:-unknown} ${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core
+          path: core
+
+      # bash on every runner, Windows included (Git Bash).
+      - name: Verify core digests
+        shell: bash
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      # A container cell runs the build Node inside the image, so the runner only needs one
+      # for the engine. A runner cell builds under the cell's Node.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.container && env.CBCI_DEFAULT_NODE || matrix.node_version }}
+
+      - name: Install engine deps
+        working-directory: core
+        run: npm ci --omit=dev --ignore-scripts
+
+      # The prebuild builds from the packed sdist alone, so no checkout.
+      - name: Download sdist
+        uses: actions/download-artifact@v8
+        with:
+          name: sdist
+          path: sdk
+
+      # Runner cells only: the build images carry their own pinned cmake.
+      - name: Pin CMake
+        if: ${{ !matrix.container }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pipx install --force "cmake==${CBCI_CMAKE_VERSION}"
+          ver=$(cmake --version | head -1)
+          echo "$ver ($(command -v cmake))"
+          [[ "$ver" == "cmake version 3."* ]] || { echo "::error::cmake on PATH is not the pinned 3.x: $ver"; exit 1; }
+
+      - name: Build container image
+        if: ${{ matrix.container }}
+        run: bash "$CORE/tasks.sh" image
+
+      - name: Build prebuild
+        if: runner.os != 'Windows'
+        run: bash "$CORE/tasks.sh" "${STAGE}"
+        env:
+          STAGE: ${{ matrix.container && 'prebuild-container' || 'prebuild' }}
+
+      # Static boringssl's x64 assembly needs nasm, and the runner image has none.
+      # tasks.ps1 checks for it, falling back to the installer's default directory.
+      - name: Install NASM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build prebuild (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '& "$env:CORE/tasks.ps1" prebuild'
+
+      # Fetched by name, not from the manifest: it only runs once something has gone wrong.
+      - name: Windows toolchain diagnostics
+        if: failure() && runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $base = "https://raw.githubusercontent.com/$env:CBCI_REPO/$env:CBCI_REF/$env:CBCI_PATH"
+          $diag = Join-Path $env:RUNNER_TEMP 'windows-toolchain-diag.ps1'
+          curl.exe -fsSL "$base/windows-toolchain-diag.ps1" -o $diag
+          if ($LASTEXITCODE -ne 0) { Write-Host "could not fetch windows-toolchain-diag.ps1"; exit 0 }
+          & $diag
+        env:
+          CBCI_REPO: ${{ inputs.cbci_repo }}
+          CBCI_REF: ${{ inputs.cbci_ref }}
+          CBCI_PATH: ${{ inputs.cbci_path }}
+          CBCI_DIAG_CONTEXT: prebuild failed (no vcvarsall; cmake-js picks the instance, toolset pinned by CBCI_MSVC_TOOLSET)
+          CBCI_DIAG_NODE: ${{ runner.name }}
+
+      # Laid out as the SDK tree expects, so validate and publish download it straight into
+      # sdk/. Debug symbols travel with it, as in the Jenkins stash.
+      - name: Upload prebuild
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            sdk/prebuilds/
+            sdk/prebuildsDebug/
+            sdk/buildInfo/
+          retention-days: ${{ env.RETENTION_DAYS }}
+          if-no-files-found: error
+
+      # Which binaries and .pdb files the build did produce, when the symbol split failed.
+      - name: Upload repair diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repair-diag-${{ matrix.artifact }}
+          path: sdk/repairDiag/
+          retention-days: ${{ env.RETENTION_DAYS }}
+          if-no-files-found: ignore
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-${{ matrix.artifact }}
+          path: logs/
+          retention-days: ${{ env.RETENTION_DAYS }}
+          if-no-files-found: warn
+
+  # Lets a caller test the prebuilds when only validate failed: a validate cell can be
+  # cancelled waiting for a hosted macOS runner, which would otherwise skip all tests.
+  prebuilds:
+    name: prebuilds built
+    runs-on: ubuntu-24.04
+    needs: [sdist, build]
+    if: >-
+      ${{ !cancelled() && needs.sdist.result == 'success'
+      && contains(fromJSON('["success", "skipped"]'), needs.build.result) }}
+    outputs:
+      built: ${{ steps.built.outputs.built }}
+    steps:
+      - id: built
+        run: echo "built=true" >> "$GITHUB_OUTPUT"
+
+  validate:
+    name: validate ${{ matrix.platform }} ${{ matrix.arch }} node${{ matrix.version }} ${{ matrix.install_type }}
+    runs-on: ${{ matrix.os }}
+    needs: [core, plan, sdist, build]
+    # Any failed build cell stops the stage; a skipped build (sdist-only) still validates.
+    if: >-
+      ${{ !cancelled() && needs.sdist.result == 'success'
+      && contains(fromJSON('["success", "skipped"]'), needs.build.result)
+      && needs.plan.outputs.has_validate == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.validate_matrix) }}
+    env:
+      CBCI_TEST_RUNTIME: ${{ matrix.runtime }}
+      CBCI_TEST_VERSION: ${{ matrix.version }}
+      CBCI_TEST_PLATFORM: ${{ matrix.platform }}
+      CBCI_TEST_ARCH: ${{ matrix.arch }}
+      CBCI_INSTALL_TYPE: ${{ matrix.install_type }}
+      CBCI_LOG_FILE: ${{ github.workspace }}/logs/validate.log
+      LOG_NAME: logs-validate-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.version }}-${{ matrix.install_type }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core
+          path: core
+
+      # bash on every runner, Windows included (Git Bash).
+      - name: Verify core digests
+        shell: bash
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      # The cell's Node runs the engine too, as it does on Jenkins. A container cell
+      # (alpine) brings its own Node, so the runner only needs one to install engine deps.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.container && env.CBCI_DEFAULT_NODE || matrix.version }}
+
+      - name: Install engine deps
+        working-directory: core
+        run: npm ci --omit=dev --ignore-scripts
+
+      - name: Download sdist
+        uses: actions/download-artifact@v8
+        with:
+          name: sdist
+          path: sdk
+
+      - name: Download prebuild
+        if: ${{ matrix.prebuild_artifact }}
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.prebuild_artifact }}
+          path: sdk
+
+      - name: Validate
+        if: runner.os != 'Windows'
+        run: bash "$CORE/tasks.sh" "${STAGE}"
+        env:
+          STAGE: ${{ matrix.container && 'validate-container' || 'validate' }}
+
+      - name: Validate (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '& "$env:CORE/tasks.ps1" validate'
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.LOG_NAME }}
+          path: logs/
+          retention-days: ${{ env.RETENTION_DAYS }}
+          if-no-files-found: warn
