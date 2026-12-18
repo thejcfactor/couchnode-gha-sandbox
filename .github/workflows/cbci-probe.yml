@@ -1,0 +1,418 @@
+name: cbci-probe
+
+# Smoke test of the CI core on hosted runners: core -> plan -> lint -> sdist -> one
+# linux x64 prebuild -> validate that prebuild on every validate Node.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cbci_repo:
+        description: "Public repository holding the CI core."
+        required: false
+        default: "couchbaselabs/sdkbuild-jenkinsfiles"
+        type: string
+      cbci_ref:
+        description: "CI core ref (branch/tag/sha). A work branch tests unpublished core."
+        required: false
+        default: "master"
+        type: string
+      cbci_path:
+        description: "Directory of the CI core inside cbci_repo."
+        required: false
+        default: "couchnode/ci_scripts_v1"
+        type: string
+      libc:
+        description: "linux libc flavor for the probe prebuild. musllinux skips validate (it needs a musl Node)."
+        required: false
+        default: "manylinux"
+        type: choice
+        options:
+          - manylinux
+          - musllinux
+      config_override:
+        description: "JSON object deep-merged over ci-config.yaml (CBCI_CONFIG_OVERRIDE)."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cbci-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CORE: ${{ github.workspace }}/core
+  # Kept apart from the core so the core never dirties the version stamp or gets linted.
+  SDK: ${{ github.workspace }}/sdk
+  # Tooling Node for the engine, lint and sdist; the build unit's Node is the matrix's.
+  CBCI_DEFAULT_NODE: "22.14.0"
+  # The cxx core's CPM deps need cmake < 4.
+  CBCI_CMAKE_VERSION: "3.31.*"
+  # Same default as the Jenkins INSTALL_TYPES param: sdist cells compile, so opt in.
+  INSTALL_TYPES: prebuild
+
+jobs:
+  core:
+    name: core (${{ inputs.cbci_ref }})
+    runs-on: ubuntu-24.04
+    steps:
+      # bootstrap.sh verifies every file against its pinned sha256.
+      - name: Stage CI core
+        run: |
+          set -euo pipefail
+          base="https://raw.githubusercontent.com/${CBCI_REPO}/${CBCI_REF}/${CBCI_PATH}"
+          echo "CI core from ${base}"
+          curl -fsSL "${base}/bootstrap.sh" -o "${RUNNER_TEMP}/bootstrap.sh"
+          CBCI_BASE_URL="$base" CBCI_DEST="$CORE" bash "${RUNNER_TEMP}/bootstrap.sh"
+        env:
+          CBCI_REPO: ${{ inputs.cbci_repo }}
+          CBCI_REF: ${{ inputs.cbci_ref }}
+          CBCI_PATH: ${{ inputs.cbci_path }}
+
+      # Re-checked by every consumer: artifacts are not a verified channel. node_modules is
+      # left behind; each consumer reinstalls it from the verified package-lock.json.
+      - name: Record core digests
+        working-directory: core
+        run: |
+          set -euo pipefail
+          rm -rf node_modules
+          find . -maxdepth 1 -type f -printf '%P\n' | sort | xargs sha256sum > "${RUNNER_TEMP}/SHA256SUMS"
+          mv "${RUNNER_TEMP}/SHA256SUMS" SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload core
+        uses: actions/upload-artifact@v7
+        with:
+          name: cbci-core
+          path: core/
+          retention-days: 3
+
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    needs: core
+    outputs:
+      build_matrix: ${{ steps.matrix.outputs.build_matrix }}
+      validate_matrix: ${{ steps.matrix.outputs.validate_matrix }}
+    env:
+      CBCI_PROJECT_ROOT: ${{ github.workspace }}/sdk
+      CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core
+          path: core
+
+      - name: Verify core digests
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.CBCI_DEFAULT_NODE }}
+
+      - name: Install engine deps
+        working-directory: core
+        run: npm ci --omit=dev --ignore-scripts
+
+      # Full depth: the commit gates and the version stamp both need history and tags.
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate config
+        run: node "$CORE/engine.mjs" validate-config
+
+      - name: Display info
+        run: bash "$CORE/tasks.sh" display-info
+
+      # One linux x64 build cell, picked by libc (musllinux cells have platform "alpine"),
+      # and the validate cells that install its prebuild.
+      - name: Build matrices
+        id: matrix
+        run: |
+          set -euo pipefail
+          node "$CORE/gha.mjs" matrices > matrices.json
+          build=$(jq -c '
+            [ .build_prebuild.include[]
+              | select(.arch == "x64" and .libc == $ENV.PROBE_LIBC) ]
+            | {include: .}' matrices.json)
+          echo "$build" | jq .
+          count=$(jq '.include | length' <<<"$build")
+          if [ "$count" -ne 1 ]; then
+            echo "::error::expected exactly 1 cell for x64/${PROBE_LIBC}, build_prebuild has ${count}"
+            exit 1
+          fi
+          artifact=$(jq -r '.include[0].artifact' <<<"$build")
+          validate=$(jq -c --arg a "$artifact" '
+            [ .validate.include[] | select(.prebuild_artifact == $a) ] | {include: .}' matrices.json)
+          echo "$validate" | jq .
+          echo "build_matrix=$build" >> "$GITHUB_OUTPUT"
+          echo "validate_matrix=$validate" >> "$GITHUB_OUTPUT"
+        env:
+          # Via env: an input interpolated into the script would be executed.
+          PROBE_LIBC: ${{ inputs.libc }}
+
+      - name: Upload plan
+        uses: actions/upload-artifact@v7
+        with:
+          name: probe-plan
+          path: matrices.json
+          retention-days: 3
+
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    needs: core
+    env:
+      CBCI_PROJECT_ROOT: ${{ github.workspace }}/sdk
+      CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core
+          path: core
+
+      - name: Verify core digests
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.CBCI_DEFAULT_NODE }}
+
+      - name: Install engine deps
+        working-directory: core
+        run: npm ci --omit=dev --ignore-scripts
+
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Lint
+        run: bash "$CORE/tasks.sh" lint
+        env:
+          CBCI_LOG_FILE: ${{ github.workspace }}/logs/lint.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: probe-logs-lint
+          path: logs/
+          retention-days: 3
+          if-no-files-found: warn
+
+  sdist:
+    name: sdist
+    runs-on: ubuntu-24.04
+    needs: [core, lint]
+    env:
+      CBCI_PROJECT_ROOT: ${{ github.workspace }}/sdk
+      CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core
+          path: core
+
+      - name: Verify core digests
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.CBCI_DEFAULT_NODE }}
+
+      - name: Install engine deps
+        working-directory: core
+        run: npm ci --omit=dev --ignore-scripts
+
+      # The runner's own cmake may be 4.x. sdist configures the core to bake the CPM cache.
+      - name: Pin CMake
+        run: |
+          set -euo pipefail
+          pipx install --force "cmake==${CBCI_CMAKE_VERSION}"
+          cmake --version
+
+      # Submodules here only: the sdist bakes the CPM cache every prebuild builds from.
+      - name: Checkout SDK
+        uses: actions/checkout@v7
+        with:
+          path: sdk
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build sdist
+        run: bash "$CORE/tasks.sh" sdist
+        env:
+          CBCI_LOG_FILE: ${{ github.workspace }}/logs/sdist.log
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@v7
+        with:
+          name: probe-sdist
+          path: |
+            sdk/*.tgz
+            sdk/buildInfo/
+          retention-days: 3
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: probe-logs-sdist
+          path: logs/
+          retention-days: 3
+          if-no-files-found: warn
+
+  prebuild:
+    name: prebuild ${{ matrix.platform }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    needs: [core, plan, sdist]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.build_matrix) }}
+    env:
+      CBCI_BUILD_PLATFORM: ${{ matrix.platform }}
+      CBCI_BUILD_ARCH: ${{ matrix.arch }}
+      CBCI_BUILD_LIBC: ${{ matrix.libc }}
+      CBCI_BUILD_RUNTIME: ${{ matrix.runtime }}
+      CBCI_BUILD_NODE_VERSION: ${{ matrix.node_version }}
+      CBCI_PROJECT_ROOT: ${{ github.workspace }}/sdk
+      CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
+      CBCI_SHA: ${{ github.sha }}
+      CBCI_BUILD_AGENT: ${{ runner.name }}
+      CBCI_BUILD_REF: "${{ github.workflow }} #${{ github.run_number }} (run ${{ github.run_id }}, attempt ${{ github.run_attempt }})"
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core
+          path: core
+
+      - name: Verify core digests
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.CBCI_DEFAULT_NODE }}
+
+      - name: Install engine deps
+        working-directory: core
+        run: npm ci --omit=dev --ignore-scripts
+
+      # The prebuild builds from the packed sdist alone, so no checkout.
+      - name: Download sdist
+        uses: actions/download-artifact@v8
+        with:
+          name: probe-sdist
+          path: sdk
+
+      # Runner image from the runner's own env, for the build-info record.
+      - name: Record runner image
+        run: echo "CBCI_BUILD_IMAGE=${ImageOS:-unknown} ${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+
+      - name: Build container image
+        if: ${{ matrix.container }}
+        run: bash "$CORE/tasks.sh" image
+
+      - name: Build prebuild
+        run: bash "$CORE/tasks.sh" "${STAGE}"
+        env:
+          STAGE: ${{ matrix.container && 'prebuild-container' || 'prebuild' }}
+          CBCI_LOG_FILE: ${{ github.workspace }}/logs/prebuild.log
+
+      - name: Upload prebuild
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            sdk/prebuilds/
+            sdk/prebuildsDebug/
+            sdk/buildInfo/
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: probe-logs-${{ matrix.artifact }}
+          path: logs/
+          retention-days: 3
+          if-no-files-found: warn
+
+  validate:
+    name: validate node${{ matrix.version }} ${{ matrix.install_type }}
+    if: ${{ inputs.libc == 'manylinux' }}
+    runs-on: ${{ matrix.os }}
+    needs: [core, plan, prebuild]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.validate_matrix) }}
+    env:
+      CBCI_TEST_RUNTIME: ${{ matrix.runtime }}
+      CBCI_TEST_VERSION: ${{ matrix.version }}
+      CBCI_TEST_PLATFORM: ${{ matrix.platform }}
+      CBCI_INSTALL_TYPE: ${{ matrix.install_type }}
+      CBCI_PROJECT_ROOT: ${{ github.workspace }}/sdk
+      CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
+    steps:
+      - name: Download CI core
+        uses: actions/download-artifact@v8
+        with:
+          name: cbci-core
+          path: core
+
+      - name: Verify core digests
+        working-directory: core
+        run: sha256sum -c SHA256SUMS
+
+      # The cell's Node runs the engine too, as it does on Jenkins.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.version }}
+
+      - name: Install engine deps
+        working-directory: core
+        run: npm ci --omit=dev --ignore-scripts
+
+      - name: Download sdist
+        uses: actions/download-artifact@v8
+        with:
+          name: probe-sdist
+          path: sdk
+
+      - name: Download prebuild
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.prebuild_artifact }}
+          path: sdk
+
+      - name: Validate
+        run: bash "$CORE/tasks.sh" validate
+        env:
+          CBCI_LOG_FILE: ${{ github.workspace }}/logs/validate.log
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: probe-logs-validate-${{ matrix.version }}-${{ matrix.install_type }}
+          path: logs/
+          retention-days: 3
+          if-no-files-found: warn
