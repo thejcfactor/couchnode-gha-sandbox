@@ -31,7 +31,7 @@ on:
           - x64
           - arm64
       libc:
-        description: "linux libc flavor for the probe prebuild. musllinux skips validate (it needs a musl Node)."
+        description: "linux libc flavor for the probe prebuild. musllinux builds and validates in alpine containers."
         required: false
         default: "manylinux"
         type: choice
@@ -370,7 +370,6 @@ jobs:
 
   validate:
     name: validate node${{ matrix.version }} ${{ matrix.install_type }}
-    if: ${{ inputs.libc == 'manylinux' }}
     runs-on: ${{ matrix.os }}
     needs: [core, plan, prebuild]
     strategy:
@@ -380,6 +379,7 @@ jobs:
       CBCI_TEST_RUNTIME: ${{ matrix.runtime }}
       CBCI_TEST_VERSION: ${{ matrix.version }}
       CBCI_TEST_PLATFORM: ${{ matrix.platform }}
+      CBCI_TEST_ARCH: ${{ matrix.arch }}
       CBCI_INSTALL_TYPE: ${{ matrix.install_type }}
       CBCI_PROJECT_ROOT: ${{ github.workspace }}/sdk
       CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
@@ -394,10 +394,11 @@ jobs:
         working-directory: core
         run: sha256sum -c SHA256SUMS
 
-      # The cell's Node runs the engine too, as it does on Jenkins.
+      # The cell's Node runs the engine too, as it does on Jenkins. A container cell
+      # (alpine) brings its own Node, so the runner only needs one to install engine deps.
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.version }}
+          node-version: ${{ matrix.container && env.CBCI_DEFAULT_NODE || matrix.version }}
 
       - name: Install engine deps
         working-directory: core
@@ -416,8 +417,9 @@ jobs:
           path: sdk
 
       - name: Validate
-        run: bash "$CORE/tasks.sh" validate
+        run: bash "$CORE/tasks.sh" "${STAGE}"
         env:
+          STAGE: ${{ matrix.container && 'validate-container' || 'validate' }}
           CBCI_LOG_FILE: ${{ github.workspace }}/logs/validate.log
 
       - name: Upload logs
