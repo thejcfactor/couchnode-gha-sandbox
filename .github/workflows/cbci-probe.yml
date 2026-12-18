@@ -294,7 +294,6 @@ jobs:
       CBCI_PROJECT_ROOT: ${{ github.workspace }}/sdk
       CBCI_CONFIG_OVERRIDE: ${{ inputs.config_override }}
       CBCI_SHA: ${{ github.sha }}
-      CBCI_BUILD_AGENT: ${{ runner.name }}
       CBCI_BUILD_REF: "${{ github.workflow }} #${{ github.run_number }} (run ${{ github.run_id }}, attempt ${{ github.run_attempt }})"
     steps:
       - name: Download CI core
@@ -322,9 +321,12 @@ jobs:
           name: probe-sdist
           path: sdk
 
-      # Runner image from the runner's own env, for the build-info record.
-      - name: Record runner image
-        run: echo "CBCI_BUILD_IMAGE=${ImageOS:-unknown} ${ImageVersion:-unknown}" >> "$GITHUB_ENV"
+      # Runner name and image for the build-info record. The runner context
+      # is not available in job-level env, so these are set from a step.
+      - name: Record runner
+        run: |
+          echo "CBCI_BUILD_AGENT=${RUNNER_NAME:-unknown}" >> "$GITHUB_ENV"
+          echo "CBCI_BUILD_IMAGE=${ImageOS:-unknown} ${ImageVersion:-unknown}" >> "$GITHUB_ENV"
 
       - name: Build container image
         if: ${{ matrix.container }}
